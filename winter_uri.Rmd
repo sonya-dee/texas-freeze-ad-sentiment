@@ -1,0 +1,244 @@
+---
+title: Politicizing Disasters: Ad Sentiment and the Texas Freeze
+author: "Sonya Doubledee"
+date: "2026-03-29"
+output: html_document
+---
+# Politicizing Disasters: Ad Sentiment Analysis and the Texas Freeze
+
+# Data Cleaning and Loading 
+
+```{r}
+# Meta Ad Library - Feb 18 - Mar 18, 2021
+# Tools
+library(tidyverse)
+library(tidytext)
+library(sentimentr)
+library(ggplot2)
+library(textdata)
+library(slider)
+library(zoo)
+library(reactable)
+
+# Load Dataset and filter ad-start date
+load_ads <- function(path, date_min, date_max) {
+  read.csv(path) %>%
+    mutate(
+      start_date = as.Date(ad_creation_time),
+      ad_text    = coalesce(ad_creative_bodies,
+                            as.character(ad_creative_link_descriptions),
+                            "")
+    ) %>%
+    filter(
+      !is.na(start_date),
+      !is.na(ad_text),
+      ad_text != "",
+      start_date >= as.Date(date_min),
+      start_date <= as.Date(date_max)
+    )
+}
+
+ads_1 <- load_ads("./data/BetweenFeb18-Mar4.csv",  "2021-02-18", "2021-03-04")
+ads_2 <- load_ads("./data/BetweenMar4-Mar10.csv",  "2021-03-05", "2021-03-10")  
+ads_3 <- load_ads("./data/BetweenMar11-Mar16.csv", "2021-03-11", "2021-03-16")
+ads_4 <- load_ads("./data/BetweenMar17-Mar18.csv", "2021-03-17", "2021-03-18")
+
+# Bind Datasets Together
+ads <- bind_rows(ads_1, ads_2, ads_3, ads_4)
+
+# Drop Any Remaining Duplicates by ad_archive_id 
+ads <- ads %>%
+  distinct(ad_archive_id, .keep_all = TRUE)
+
+# Check
+cat("Total ads:", nrow(ads), "\n")
+cat("Date range:", as.character(min(ads$start_date)), 
+    "to", as.character(max(ads$start_date)), "\n")
+cat("Duplicate ad_archive_ids remaining:", 
+    sum(duplicated(ads$ad_archive_id)), "\n")
+
+# Download CSV 
+write.csv(ads, "./data/ads_combined_Feb18_Mar18.csv", row.names = FALSE)
+```
+
+## Create Ad Scores Before Final Filtering/Sanity Check
+
+```{r}
+# Create Ad-Scores with sentimentr
+ad_scores <- ads %>%
+  mutate(sentiment = sentiment_by(ad_creative_bodies)$ave_sentiment)
+```
+
+## Filter by Keywords Further Due to Miscellaneous Ads
+
+```{r}
+# Filer dataset by keywords
+uri_keywords <- c("texas", "freeze", "storm", "power outage",
+                  "ercot", "grid", "blackout", "uri", 
+                  "electricity", "energy crisis", "weather")
+
+ads_uri_relevant <- ad_scores %>%
+  filter(str_detect(tolower(ad_text), 
+                    paste(uri_keywords, collapse = "|")))
+
+# Check
+cat("Ads remaining after relevance filter:", 
+    nrow(ads_uri_relevant), "\n")
+cat("Proportion of total dataset:", 
+    round(nrow(ads_uri_relevant)/nrow(ad_scores)*100, 1), "%\n")
+
+# Download CSV
+write.csv(ads_uri_relevant, "./data/ads_cleaned.csv", row.names = FALSE)
+```
+
+# Organize Sentiment and Top Sponsors
+
+```{r}
+sponsor_sentiment <- ads_uri_relevant %>%
+  group_by(page_name) %>%
+  summarise(
+    avg_sentiment = mean(sentiment, na.rm = TRUE),
+    ad_count      = n(),
+    .groups       = "drop"
+  ) %>%
+  filter(ad_count >= 3)
+
+# Sponsors in full dataset
+full_sponsors <- ads_uri_relevant %>% 
+  count(page_name, sort = TRUE)
+
+# Sponsors in filtered dataset  
+relevant_sponsors <- ads_uri_relevant %>% 
+  count(page_name, sort = TRUE)
+
+# Drops
+full_sponsors %>%
+  anti_join(relevant_sponsors, by = "page_name") %>%
+  head(20)
+
+print(relevant_sponsors)
+```
+
+## Figure 1
+
+```{r}
+
+sponsor_counts <- ads_uri_relevant %>%
+  group_by(page_name) %>%
+  summarise(ad_count = n()) %>%
+  arrange(desc(ad_count))
+
+print(sponsor_counts, n = 10)
+
+sponsor_counts %>%
+  slice_max(ad_count, n = 10) %>%
+  ggplot(aes(x = reorder(page_name, ad_count), y = ad_count)) +
+  geom_col(fill = "#4A90D9") +
+  coord_flip() +
+  labs(title = "Volume of Advertisements by Sponsors, N = 484", x = NULL, y = "Number of ads") +
+  theme_minimal()
+```
+
+## Figure 2 
+
+```{r}
+sponsor_sentiment <- ads_uri_relevant %>%
+  group_by(page_name) %>%
+  summarise(
+    avg_sentiment = mean(sentiment, na.rm = TRUE),
+    ad_count      = n(),
+    .groups       = "drop"
+  ) %>%
+  filter(ad_count >= 10) 
+
+ggplot(sponsor_sentiment,
+       aes(x = reorder(page_name, avg_sentiment),
+           y = avg_sentiment,
+           fill = avg_sentiment > 0)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(
+    values = c("TRUE" = "#1D9E75", "FALSE" = "#E24B4A"),
+    guide = "none"
+  ) +
+  labs(
+    title    = "Sponsor sentiment divergence: Texas freeze (Feb–Mar 2021), N = 484",
+    subtitle = "Top 10 sponsors by volume (min. 10 ads). Green = net positive, red = net negative.",
+    x        = NULL,
+    y        = "Avg. sentiment score",
+    caption  = "Source: Meta Ad Library  |  Scored with sentimentr"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 13),
+    plot.subtitle      = element_text(size = 10, color = "gray40"),
+    panel.grid.major.y = element_blank(),
+    panel.grid.major.x = element_line(color = "gray93"),
+    panel.grid.minor   = element_blank()
+  )
+```
+
+## Figure 3 
+
+```{r}
+
+daily_sentiment <- ads_uri_relevant %>%
+  group_by(start_date) %>%
+  summarise(
+    avg_sentiment = mean(sentiment, na.rm = TRUE),
+    ad_count      = n(),
+    .groups       = "drop"
+  ) %>%
+  arrange(start_date) %>%
+  mutate(
+    rolling_avg = slide_dbl(avg_sentiment, mean, .before = 1, .after = 1)
+  )
+
+
+key_dates <- tribble(
+  ~date,                 ~label,
+  as.Date("2021-02-19"), "Disaster decl."
+)
+
+
+y_max <- max(daily_sentiment$avg_sentiment, na.rm = TRUE)
+y_top <- y_max * 0.85
+
+
+ggplot(daily_sentiment, aes(x = start_date)) +
+  geom_hline(yintercept = 0, color = "gray60", linewidth = 0.4, linetype = "dashed") +
+  geom_point(
+    aes(y = avg_sentiment, size = ad_count),
+    color = "#378ADD", alpha = 0.35, show.legend = TRUE
+  ) +
+  scale_size_area(max_size = 8, name = "Ads per day") +
+  geom_line(aes(y = rolling_avg), color = "#185FA5", linewidth = 1, na.rm = TRUE) +
+  geom_vline(
+    data = key_dates, aes(xintercept = date),
+    linetype = "dotted", color = "gray40", linewidth = 0.6
+  ) +
+  geom_label(
+    data = key_dates, aes(x = date, y = y_top, label = label),
+    size = 2.8, label.size = 0, fill = "white",
+    color = "gray30", hjust = 0.5, vjust = 1, alpha = 0.85
+  ) +
+  scale_x_date(
+    date_breaks = "1 week", date_labels = "%b %d",
+    expand = expansion(mult = 0.02)
+  ) +
+  labs(
+    title    = "Ad sentiment trajectory - Texas Freeze (Feb 18 - Mar 18)",
+    subtitle = "Daily average sentiment with 3-day rolling mean. Point size = ad volume.",
+    x        = NULL, y = "Avg. sentiment score",
+    caption  = "Source: Meta Ad Library  |  Scored with sentimentr"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title         = element_text(face = "bold", size = 13),
+    plot.subtitle      = element_text(size = 10, color = "gray40"),
+    panel.grid.minor   = element_blank(),
+    panel.grid.major.x = element_blank(),
+    axis.text.x        = element_text(angle = 0, hjust = 0.5),
+    legend.position    = "bottom"
+  )
+```
